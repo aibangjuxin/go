@@ -228,7 +228,101 @@
 
 ## 3. GCP 侧核心概念（Cloud Build / Cloud Run）
 
+### 3.0 先说清楚："Trigger 命中"这一步到底发生了什么
+
+> ★ §3.1 的心智模型是从"Trigger 命中"开始的，但**"命中"是整条链路里最容易静默失败的一步**。
+> 它由三段组成：**送（事件到哪儿） → 配（谁来判定） → 建（命中之后发生什么）**。
+
+#### 第一段：送 —— 事件是谁送到 Cloud Build 的
+
+| 形态 | 谁在 GitHub 侧发事件 | 事件投到哪儿 |
+|---|---|---|
+| **2nd gen repository trigger**（我们用的） | **Cloud Build 的 GitHub App**（由 **Developer Connect** 创建并安装到目标仓库） | 该 App 的 Webhook URL 指向 Cloud Build 的 `connections:processWebhook` → 事件经 Developer Connect 转发 → 落到 **Cloud Build 的 regional endpoint** |
+| 1st gen | Cloud Build 的 GitHub App | 直接 POST 到 Cloud Build |
+| **webhook trigger** | 没有 GitHub 事件 | ★ 谁 POST 那个 URL（带对 secret）谁就起一次 build |
+| Pub/Sub trigger | 没有 GitHub 事件 | GCP topic → CEL `subscription-filter` 匹配 |
+
+★ **三个前提，缺一个就"永远不命中"**：
+
+1. **App 装到了目标仓库**（`installationState == COMPLETE`，SAML 授权完成）；
+2. **事件方向通**：GHES → Google 的网络能到（自签 CA 要 `--ssl-ca-file`）；
+3. ★ **region 一致**：trigger / connection / repository 必须在**同一个 region** ——
+   事件只会投给**那个 region** 的 Cloud Build，trigger 在别的区就永远接不到。
+
+#### 第二段：配 —— Cloud Build 拿什么规则去判"命中"
+
+事件到达后，Cloud Build 拿出**该 region 里、该仓库的所有 trigger**，逐个做匹配：
+
+| trigger 里的字段 | 拿什么去比 | 命中条件 |
+|---|---|---|
+| `github.push.branch` | push 的**源分支名** | RE2 正则匹配；**不写 = 所有分支都命中** |
+| `github.push.tag` | tag 名 | 同上 |
+| `github.pullRequest.branch` | ★ **PR 的目标分支**（`base.ref`） | 注意不是 head 分支；不写 = 所有 PR 都命中 |
+| `includeFiles` | 本次改动的文件列表 | 命中 glob 模式 → 触发 |
+| `ignoreFiles` | 同上 | 命中 → **不**触发 |
+| `commentControl` | PR 评论内容 | `COMMENTS_ENABLED` = 还得有人发一条带**触发关键词**的评论（关键词默认是 trigger 名，旧文档里写的是 `/gcbrun`，以控制台为准） |
+| `requireApproval` | — | 命中后 build 进 `QUEUED`，**要人去控制台批准**才真正跑 |
+
+> ★ **三层过滤，从粗到细**：
+> ① **事件类型层**：trigger 配了 `github.push.branch` 就只听 push，配了 `github.pullRequest.branch` 才听 PR；
+> ② **规则层**：分支正则；
+> ③ **细粒度层**：改了哪些文件 / 有没有人评论 / 要不要人工批准。
+>
+> ★ **"命中"≠"会跑"**：命中只是**创建了一个 build**。
+> 审批型 trigger 命中后还要人点一下批准；评论型还要有人评论。
+
+#### 第三段：建 —— 命中之后发生了什么
+
+```
+事件到达 region
+   │
+   ▼
+Cloud Build 逐个匹配 trigger
+   ├─ 不匹配 → ★ 静默丢弃（没有任何报错、没有通知）
+   └─ 匹配   → 创建 build
+                ├─ 把事件里的绑定值灌成 substitutions
+                │    COMMIT_SHA / BRANCH_NAME / _PR_NUMBER / _HEAD_BRANCH …
+                ├─ ★ 一个仓库可以有多个 trigger，各自独立匹配
+                │    命中几个 → 建几个 build（一次 PR 可能起好几条流水线）
+                └─ build 才开始 clone 仓库 → 按 path 读 build config → 起容器
+                     （★ 这一步之后才是 §3.2.1 讲的内容）
+```
+
+★ **"不命中 = 静默丢弃"**是这一节最重要的结论：
+GitHub 那边不会报错，Cloud Build 控制台也看不到任何东西 ——
+**只有"该出现的 build 没出现"这一个现象**。
+所以巡检必须去查"**该有的 build 有没有出现**"，而不是等 GitHub 报错。
+
+#### 一个能在你们环境里跑的最小实验
+
+```bash
+# ① 看有哪些 trigger、订阅什么、规则是什么、region 对不对
+gcloud builds triggers list --region=REGION --project=PROJECT
+gcloud builds triggers describe <TRIGGER_NAME> --region=REGION --format=yaml
+
+# ② 手工制造一次"命中后的动作"（跳过事件，直接走建 build）
+gcloud builds triggers run <TRIGGER_NAME> --region=REGION --branch=main
+```
+
+★ ② 这一条特别有用：**它把"事件有没有送到"和"trigger 规则对不对"这两件事分开了**。
+② 能跑通但 PR 开了没 build → 问题在事件投递或规则匹配；② 也跑不通 → 问题在 build config 本身。
+
+#### 不命中的五种典型原因（对着查）
+
+| 现象 | 大概率原因 |
+|---|---|
+| PR 开了但没有 build | `pullRequest.branch` 写成了 **head 分支**而不是 **base 分支**；或 PR 目标分支不是 `main` |
+| 只改文档没 build | `includeFiles` 的 glob 没匹配上 |
+| **什么都不跑** | ★ `commentControl` 默认 `COMMENTS_ENABLED` → 没人评论触发关键词 → 必须显式设 `COMMENTS_DISABLED` 或 `NONE` |
+| 手动能跑、PR 不能 | 事件投递方向不通（GHES → GCP 网络 / 自签 CA） |
+| 配好了但永远收不到 | ★ **region 不一致**：trigger 在 A 区、connection 在 B 区 → 事件送错地方 |
+
+> ★ 第三条（`commentControl`）是**最高频的坑**：不显式写，PR 开了也不会跑，
+> 而且**没有任何报错** —— 表现就是"CI 好像没生效"。
+
 ### 3.1 Cloud Build 心智模型
+
+> 📌 **"Trigger 命中"这一步的完整机制 → 见 §3.0**（事件怎么送到 Cloud Build、拿什么规则判命中、命中后建什么）
 
 ```
 Trigger 命中 → Cloud Build API 收到请求
@@ -258,6 +352,190 @@ Trigger 命中 → Cloud Build API 收到请求
 > **webhook trigger 不认识 GitHub → 不会自动把 build 状态回写成 check**。
 > 这正是"我们必须自己写 report 回 PR"的架构原因。
 > → 官方建议：仓库事件优先用 **repository trigger（GitHub App 型）**。
+>
+> 📌 **那"仓库里的 build config 文件"到底是怎么被找到并跑起来的 → 见 §3.2.1「谁在调用 build config：三个绑定」**
+
+#### 3.2.1 谁在调用 build config：三个绑定
+
+> **一句话结论**
+> ★ **把 YAML 放进 Git 仓库里，它自己什么都不做。**
+> 它只是一份"待读取的文件"。真正让"自动"发生的是一个**在 GCP 侧的另一个资源：Trigger**，
+> 而 trigger 里用**一行路径字符串**指向那份文件 —— **那行路径就是全部的"绑定"**。
+
+##### ① 先校准一下你的心智模型
+
+> 你说的这段，**方向完全正确**，但有三处需要精确化 —— 精确化之后，整条链路就不会再有
+> "到底是 Cloud Build 还是 Cloud Run"这种混淆了。
+
+| 你的说法 | 判定 | 更精确的说法 |
+|---|---|---|
+| "Cloud Build 不可能随时都 Build，必须给它一个动作" | ✅ 对 | 这个"动作"有**三个层级**：事件驱动（trigger 自动）、手动重跑、本地提交（见下面 ② 的表） |
+| "我在配置 Webhook 的时候，其实有一个对应的逻辑" | ⚠️ 需精确 | 2nd gen repository trigger 模式下，**GitHub 侧那个 webhook 是 Cloud Build 自己的 GitHub App 的**（通过 Developer Connect 装到你的仓库），**不是你自己配的**；真正决定"这次要不要跑"的**匹配逻辑写在 trigger 规则里**（branch regex / PR pattern / included-files） |
+| "Webhook 对应的 PR 才会去 Trigger 对应的 Cloud Run" | ⚠️ 混了两个东西 | 事件命中的是 **trigger（一个 GCP 资源）→ 它创建一个 build**。★ **Cloud Run 在这条链路上根本不出现** —— 只有当你自己写中转层时才有 Cloud Run（那是"架构 B"，见 §3.5） |
+| "运行的时候，它里边才会有这一个待读取的文件，指定到那个 path" | ✅ 方向对 | 精确说是：**Cloud Build 服务端**在 build 启动时 clone 仓库 → 按 `path` **现场打开**那个文件 → 解析成 steps → 起容器。★ 文件不是"被塞进去"的，是**每次 build 都重读一遍**（所以改完要重新 push 才生效） |
+| "path 就是那个绑定" | ✅ 对 | 这正是"三个绑定"里的第 3 个开关，也是**三个里唯一会报错**的那个（另两个坏了是静默的） |
+
+> ★ **一句话把你的模型固定下来**：
+>
+> **事件（Cloud Build 的 GitHub App 推的） → trigger 规则匹配 → 创建 build
+> → build clone 仓库 → 按 path 打开 build config → 起容器跑 steps**
+>
+> **Cloud Run 不是 Cloud Build 的一部分。**
+> 它只在"**你自己写的架构**"里出现：webhook 中转层、回写器、或者 cr-check 这种 App 后端。
+> 走官方 repository trigger 的路线上，全程没有 Cloud Run。
+
+##### ② build 的三个入口（"我必须给它一个动作"的完整答案）
+
+| 入口 | 命令 | 走 Git 吗？ | 用哪份 build config | 什么时候用 |
+|---|---|---|---|---|
+| **事件驱动** | （trigger 自动创建 build） | ✅ clone | `trigger.gitFileSource.path` 指向的那份 | 日常 |
+| **手动重跑** | `gcloud builds triggers run <TRIGGER> --branch=<BRANCH> --region=<REGION>` | ✅ clone | 同上 | CI 挂了要重跑。★ PR 页面的 "Re-run jobs" **只对 Actions 生效**，Cloud Build 得去控制台 History → Retry |
+| **本地提交** | `gcloud builds submit --config <path> --region=<REGION>` | ❌（用本地源码） | 你 `--config` 指的那份 | ★ **验证"yaml 本身对不对"**，把"配置错"和"触发链路断"分成两个问题 |
+
+> ★ 这张表就是"**我必须给它一个动作**"的完整答案：
+> **前两个入口走 Git（用的是仓库里那份文件），第三个完全绕过 Git。**
+> 也正因为有第三个入口 → 你才能在**不动 GitHub、不建 trigger** 的情况下，
+> 单独把一份 build config 验通 —— 这就是 §3.2.1 末尾「三条立刻能跑的验证命令」里那条 `gcloud builds submit` 的价值。
+
+##### ③ 先破除最大的误解：仓库里有两个 YAML，作用完全不同
+
+| 文件 | 谁读它 | 什么时候读 | 读完之后 |
+|---|---|---|---|
+| trigger 定义 YAML<br>（如 `trigger/trigger-github-pr.yaml`） | **你本地的 gcloud CLI** | **只在创建 trigger 的那一刻**读一次 | 变成一个 GCP 上的 **trigger 资源**（存进 GCP 数据库，跟 Git 再无关系） |
+| build config YAML<br>（如 `ci-test.yaml` / `trigger/cloudbuild.yaml`） | **Cloud Build 服务端** | **每一次 build 运行的时候**从 Git 里读 | 按里面的 `steps[]` 起容器执行 |
+
+> ★ 所以：**trigger YAML 是"创建说明书"，build config YAML 是"每次都重新读的施工图"**。
+> 前者读一次就退休了；后者每次 build 都重读一遍。
+
+##### ④ 那根"线"：trigger 里的 `gitFileSource.path`
+
+```yaml
+# trigger/trigger-github-pr.yaml（trigger 定义）
+gitFileSource:
+  path: ci-simulation/trigger/cloudbuild.yaml          # ← 就是这一行把两者连起来
+  repository: projects/PROJECT_ID/locations/REGION/connections/CONN/repositories/REPO
+```
+
+- 这行 `path` 是**相对于仓库根目录**的字符串，**不是本地路径**。
+- ★ **Cloud Build 没有任何"扫描仓库找配置文件"的自动发现机制。**
+  唯一的"默认"是本地 `gcloud builds submit`（不带 `--config`）会找当前目录的 `cloudbuild.yaml`。
+- ★ **路径写错 → 找得到仓库、但读不到配置 → build 直接失败**（这是三个绑定里唯一会"响"的错误）。
+
+##### ⑤ 完整时序：谁 → 谁 → 读哪一行
+
+```
+① 你 push 一个 PR
+ │
+        ▼
+② GitHub（GHES）
+   · Cloud Build 的 GitHub App 收到 pull_request 事件
+   · 这个 App 是通过 Developer Connect connection 装到你仓库的
+        │  事件经 Developer Connect 转给 Cloud Build
+        ▼
+③ Cloud Build 的 trigger 规则匹配
+   · trigger.github.pullRequest.branch = "^main$"  → 匹配上了
+   · ★ 它去哪儿拿配置？读 gitFileSource.path 这一行 → ci-simulation/trigger/cloudbuild.yaml
+        │
+        ▼
+④ Cloud Build 创建 build（用 trigger 上的 serviceAccount，不是 build config 里的）
+   · ① 用 connection 的凭据 **clone 仓库**（PR 场景 → 检出 PR 的合并结果）
+   · ② **打开刚才那个 path 指向的文件** → 解析成 steps[]
+   · ③ 按 steps 起容器
+        │
+        ▼
+⑤ 容器里跑脚本
+   · step.args = ['-c', 'make test-helm'] → 跑的是仓库里的 **Makefile**
+   · Makefile 又去调 scripts/ 下的 .sh / .py
+   · ★ 一次 CI 实际涉及**三层文件**：
+   │     build config（编排） → Makefile（入口） → 脚本（真正的逻辑）
+        │
+        ▼
+⑥ build 结束
+   · ★ repository trigger 会**自动把结果回写成 PR 上的一条 check**（名字由 trigger 名决定）
+   · report 文字回填是 build 内部自己调 GitHub API 干的（trigger/cloudbuild.yaml 的最后那个 step）
+```
+
+##### ⑥ 对应到 `citest-simulation/` 的三个文件
+
+| 文件 | 角色 | 关键行 |
+|---|---|---|
+| `ci-test.yaml` | build config（PR CI 用，4 个 step 的简化版） | 头部注释写着 `--build-config=ci-simulation/ci-test.yaml` |
+| `trigger/trigger-github-pr.yaml` | trigger 定义（**只被 gcloud CLI 读一次**） | `gitFileSource.path: ci-simulation/trigger/cloudbuild.yaml` |
+| `trigger/cloudbuild.yaml` | build config（6 个 step，带 report 回填） | `steps[]` |
+
+> ⚠️ **注意这里有个不一致**：
+> `ci-test.yaml` 的注释说 trigger 指向它，但 `trigger-github-pr.yaml` 里的 `path` 指向的是
+> `trigger/cloudbuild.yaml` —— **是两个不同的文件**。
+> 要么改 `path`，要么把 `ci-test.yaml` 当"最小样例"另建一个 trigger。**二选一，别都留着造成漂移。**
+
+##### ⑦ YAML 被读到之后，"协调"是怎么发生的
+
+`steps[]` 是一个 **DAG**，靠两个字段表达：
+
+```yaml
+- id: 'install-deps'          # ① 节点名 → 被别人引用
+  ...
+- id: 'helm-lint-render'
+  waitFor: ['install-deps']   # ② 依赖：必须等 install-deps 完成
+```
+
+| 规则 | 说明 |
+|---|---|
+| **没写 `waitFor`** | 默认**等所有前序 step 都结束**（隐式串行）。想并行必须显式写 `waitFor: ['x']` |
+| **`waitFor` 里引用的 `id` 必须存在** | 写错 → build 启动阶段直接报错 |
+| **容器之间只共享 `/workspace`** | `install-deps` 装到 `/workspace/.../.tools/bin` 的 helm，后面的 step 必须靠 `env` 显式把 `.tools/bin` 加进 `PATH` 才用得到 |
+| **`dir: 'ci-simulation'`** | 相对 **`/workspace`** —— 也就是"仓库根目录下的 ci-simulation 子目录" |
+| **`timeout` 有两级** | step 级（单个容器）+ 顶层（整个 build 的墙钟上限） |
+
+##### ⑧ "自动"到底由什么保证？三个开关，缺一不可
+
+| # | 开关 | 坏了会怎样 | 有没有声音 |
+|---|---|---|---|
+| 1 | **trigger 存在**（`gcloud builds triggers list` 能看到） | 完全不触发 | ❌ 静默 |
+| 2 | **事件匹配**（branch regex / PR pattern 对得上） | 不触发 | ❌ 静默 |
+| 3 | **path 写对**（相对仓库根） | build 失败 | ✅ 会响 |
+
+> ★ 这就是为什么"**trigger 存在但一直不跑**"是静默故障 —— 前两个开关坏了都没有任何声音。
+> ★ 匹配规则的完整字段与"不命中的五种典型原因" → 见 §3.0。
+> 所以**巡检必须去查"该有的 build 有没有出现"**，而不是只看 GitHub 那边有没有报错。
+
+##### ⑨ 相关的坑
+
+| 坑 | 说明 |
+|---|---|
+| **PR 分支上的 build config 可被篡改** | PR trigger 用的就是 **PR 分支里那个 yaml**（PR 作者能改）。→ 特权逻辑绝不能放进去；需要特权就从 main 读 |
+| **serviceAccount 被覆盖** | trigger 上写了 SA，build config 里写的 SA **在 trigger 场景下会被忽略** |
+| **已开着的 PR 不会补跑** | trigger 建好 / 改好后，要再 push 一个 commit 才会有新 build |
+| **region 必须一致** | trigger、connection、repository、SA 要在同一个 region |
+| **改了 yaml 不影响已存在的 build** | 已创建的 build 用的是它启动时读到的那份；改了要重新 push 才生效 |
+| **"一条 build = 一条 check"** | 4 个 step ≠ 4 条 check；PR 上只有 1 条，名字由 trigger 名决定 |
+| **PR 触发时检出的是"合并结果"** | build 里看到的是 PR head + base 最新代码的**全量**，不是"本次改动" → 增量要自己算 diff |
+
+##### ⑩ 三条立刻能跑的验证命令
+
+```bash
+# ① trigger 在不在？path 指向哪里？事件规则是什么？
+gcloud builds triggers describe pr-validate-with-report --region=REGION --format=yaml
+
+# ② connection 装好了吗？（installationState 必须 COMPLETE）
+gcloud builds connections describe CONN --region=REGION --location=REGION
+
+# ③ 本地不经过 trigger 直接跑一次（验证 yaml 本身没问题）
+gcloud builds submit --config ci-simulation/ci-test.yaml --region=REGION
+```
+
+> ★ ③ 特别有用：**它把"配置对不对"和"触发链路通不通"这两件事分开了**。
+> `submit` 成功但 PR 上没 check → 问题在 trigger / connection；
+> `submit` 也失败 → 问题在 yaml 本身。
+
+##### ⑪ 交叉阅读
+
+| 主题 | 文档 |
+|---|---|
+| Trigger 能做什么 | [../citest-simulation/cloud-build-trigger-guide.md](../citest-simulation/cloud-build-trigger-guide.md) |
+| 可落地的 trigger 模板 | [../citest-simulation/trigger/trigger-github-pr.yaml](../citest-simulation/trigger/trigger-github-pr.yaml) · [../citest-simulation/trigger/trigger-webhook.yaml](../citest-simulation/trigger/trigger-webhook.yaml) |
+| build config 范例（带 report 回填） | [../citest-simulation/trigger/cloudbuild.yaml](../citest-simulation/trigger/cloudbuild.yaml) |
+| PR CI 的 build config | [../citest-simulation/ci-test.yaml](../citest-simulation/ci-test.yaml) |
 
 ### 3.3 Developer Connect / repository / trigger 三件套
 
@@ -770,10 +1048,63 @@ mindmap
         substitution_STRICT
         BYOSA
         Secret_Manager
+      Trigger命中怎么发生
+        送
+          CloudBuild的GitHubApp
+          经DeveloperConnect转发
+          三个前提
+            App装到目标仓库
+            事件方向通
+            region一致
+        配
+          三层过滤
+            事件类型层
+            分支正则层
+            文件评论审批层
+          命中不等于会跑
+        建
+          灌substitutions
+          多trigger各建各的
+          然后才是clone与读配置
+        不命中_静默丢弃
+      配置怎么被找到
+        心智模型
+          事件_匹配_创建build
+          clone后按path现场打开
+          每次build重新读一遍
+          Cloud_Run不在这条链路上
+        三个入口
+          事件驱动_走Git
+          手动重跑_走Git
+          本地提交_绕过Git
+        两个YAML两种命运
+          trigger_YAML_只读一次
+          build_config_每次重读
+        那根线
+          gitFileSource_path
+          相对仓库根不是本地路径
+          没有自动发现机制
+        三个开关
+          trigger存在_静默失效
+          事件匹配_静默失效
+          path写对_会报错
+        协调执行
+          steps是一个DAG
+          id与waitFor
+          缺省即隐式串行
+          只共享workspace
+          dir相对workspace
+          两级timeout
+        三层文件
+          build_config_编排
+          Makefile_入口
+          scripts_真正的逻辑
       Cloud_Run
         Webhook中转
         回写器
         自研App后端
+        build_部署_用digest不用tag
+        set_secrets_传名字不传明文
     判定语义
       fail_closed
       幂等

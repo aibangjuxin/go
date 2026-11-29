@@ -1,6 +1,8 @@
 # CR Check · Go 实现
 
 > 📌 **Mind Map**：[cr-check-mindmap.md](cr-check-mindmap.md) —— 本项目知识导览（mermaid 思维导图 + R1~R7 判定引擎详解）
+>
+> 📌 **切换方案**：[actions-to-webhook-migration.md](actions-to-webhook-migration.md) —— 把 GitHub Actions 免费提供的门禁换成自研 Webhook：要准备什么、哪些已有、哪些要新写
 
 > **这是自研 GitHub App（CR Check）的可运行代码。**
 >
@@ -586,4 +588,5 @@ make docker      # 构建镜像
 | Webhook 与后端服务（代码怎么跑起来 / Webhook URL 是什么） | [`../webhook-and-backend-service.md`](../webhook-and-backend-service.md) |
 | 外部交互模型：pull → push 的契约变化 | [`../12-webhook-push-vs-pull.md`](../12-webhook-push-vs-pull.md) |
 | GitHub App 概念 / 三层门禁 | [`../11-github-app-concepts.md`](../11-github-app-concepts.md) |
+| **Actions → Webhook 切换方案与准备清单** | [`actions-to-webhook-migration.md`](actions-to-webhook-migration.md) |
 | 专题索引 | [`../README.md`](../README.md) |

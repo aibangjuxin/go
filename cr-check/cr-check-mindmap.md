@@ -2,6 +2,8 @@
 
 > 结构与命名对齐 [gcp-mindmap.md](file:///Users/lex/git/knowledge/gcp/gcp-mindmap.md)；
 > 总索引见 [go-mindmap.md](../go-mindmap.md)。
+>
+> **切换方案**（Actions → Webhook）：[actions-to-webhook-migration.md](actions-to-webhook-migration.md)
 
 > **需求（一句话）**
 > 部署到 **PRD 环境** 的每一个 PR，必须携带一个**变更单（CR）编号**；

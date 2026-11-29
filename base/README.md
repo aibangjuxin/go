@@ -1,5 +1,7 @@
 # Go 学习笔记
 
+> 📌 **Mind Map**：[base-mindmap.md](base-mindmap.md) —— 本目录知识导览（mermaid 思维导图 + 详解 + 阅读路线）
+
 基于 `/Users/lex/git/go/cr-check` 这个真实项目整理的 Go 核心概念速查。
 
 ## 入口

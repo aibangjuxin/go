@@ -1,5 +1,7 @@
 # kitty-draw — 在 Rex 窗格里画图
 
+> 📌 **Mind Map**：[../tools-mindmap.md](../tools-mindmap.md) —— 工具知识导览（mermaid 思维导图 + 三个脚本职责）
+
 用 [Kitty 图形协议](https://sw.kovidgoyal.net/kitty/graphics-protocol/) 把图片直接画进终端。
 
 Rex 终端内建 Ghostty，支持 Kitty 图形协议，所以任何 Rex 窗格都能接收图片。

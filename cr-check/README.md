@@ -1,5 +1,7 @@
 # CR Check · Go 实现
 
+> 📌 **Mind Map**：[cr-check-mindmap.md](cr-check-mindmap.md) —— 本项目知识导览（mermaid 思维导图 + R1~R7 判定引擎详解）
+
 > **这是自研 GitHub App（CR Check）的可运行代码。**
 >
 > **需求**：部署到 **PRD 环境**的每一个 PR，必须携带一个**变更单（CR）编号**；

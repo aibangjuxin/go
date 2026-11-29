@@ -1,5 +1,7 @@
 # ci-simulation —— 用 Cloud Build 给 PR 加 CI 门禁（最小可跑样例）
 
+> 📌 **Mind Map**：[ci-simulation-mindmap.md](ci-simulation-mindmap.md) —— 本目录知识导览（mermaid 思维导图 + 四个实测坑详解）
+
 这个目录是 **一整套可运行的演示**：在 GitHub 上提一个 PR → Cloud Build 自动跑一遍这里的检查 →
 PR 页面出现一条 **Check** → 设成 required 之后，红了就合不进去。
 

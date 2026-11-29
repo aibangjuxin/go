@@ -1,5 +1,7 @@
 # PR Checks —— 不接 Cloud Build 也能跑通"PR → Check"
 
+> 📌 **Mind Map**：[../demo-mindmap.md](../demo-mindmap.md) —— PR 门禁知识导览（mermaid 思维导图 + 两个执行器对比）
+
 这个目录演示的是 **PR 门禁这件事本身**，而不是 Cloud Build。
 
 ## 一句话

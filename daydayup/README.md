@@ -1,5 +1,7 @@
 # daydayup · 每天学一点 Go
 
+> 📌 **Mind Map**：[daydayup-mindmap.md](daydayup-mindmap.md) —— 学习地图导览（mermaid 思维导图 + 每天要点）
+
 > **目标**：每天 10 分钟，掌握一个 Go 小技巧。
 > 攒够 30 天之后，能独立读懂 [`cr-check`](../cr-check) 的代码，并且敢自己改。
 

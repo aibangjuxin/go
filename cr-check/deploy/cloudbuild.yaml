@@ -1,0 +1,280 @@
+# =============================================================================
+# cloudbuild.yaml —— cr-check：构建镜像 → 推送 → 部署到 Cloud Run → 冒烟验证
+# =============================================================================
+#
+# 【这份文件在教什么】
+#   Cloud Build 的 build config 就是一个 YAML，四个顶层块：
+#
+#     steps[]         —— 干活的地方。每个 step = 一个容器。
+#                        ★ 容器之间只共享 /workspace，其余（进程、环境变量、装的工具）全部隔离。
+#     options{}       —— 跑在哪台机器上、留多久日志、要不要供应链证据等"全局开关"。
+#     substitutions{} —— 触发时注入的变量（相当于函数的参数）。
+#     artifacts{}     —— 产出物往哪放（logs / digest / report）。
+#
+# 【它能怎么跑】
+#   ① 被 trigger 引用（合入 main / 打 tag 时自动跑）：
+#        gcloud builds triggers create github \
+#          --name=cr-check-deploy \
+#          --repo-name=ORG/REPO \
+#          --build-config=deploy/cloudbuild.yaml \
+#          --service-account=... --region=asia-northeast1
+#      ★ trigger 上还要下发这两个 substitution（否则部署步骤会 fail fast）：
+#          --substitutions=_GITHUB_APP_ID=12345,_GITHUB_APP_INSTALLATION_ID=67890
+#   ② 本地手动跑（等价于"我本地点一下构建"）：
+#        gcloud builds submit --config deploy/cloudbuild.yaml --region=asia-northeast1
+#
+# 【三个必须先记住的坑】
+#   ① serviceAccount 写在 build config 里，**在 trigger 场景下会被 trigger 上的 SA 覆盖**。
+#      → 权限以 trigger 为准，两边配成同一个 BYOSA 最省心。
+#   ② 每个 step 都是全新容器：上一个 step 装的工具，下一个 step 看不到。
+#      → 跨 step 传值只能用 /workspace 里的文件（下面用 digest.txt）。
+#   ③ substitution 默认 ALLOW_LOOSE：拼错的变量会被**静默替换成空串**。
+#      → 下面统一开 substitutionOption: STRICT，让它 fail fast。
+#
+# 【执行体归属声明】
+#   这份 build config 里跑的是"我们自己的代码、我们自己的机器"，
+#   源码不进 GitHub 托管 runner —— 这正是我们放弃 GitHub Actions 的根因。
+# -----------------------------------------------------------------------------
+
+# ── 触发时注入的参数 ────────────────────────────────────────────────────────
+# 自定义 substitution 必须以下划线开头。
+substitutions:
+  _REGION: 'asia-northeast1'                                  # Cloud Run / Build 的 region
+  _SERVICE: 'cr-check'                                        # Cloud Run 服务名
+  _AR: 'asia-northeast1-docker.pkg.dev/$PROJECT_ID/cr-check'   # Artifact Registry 仓库路径
+  _RUNTIME_SA: 'cr-check-run@$PROJECT_ID.iam.gserviceaccount.com'  # ★ 运行时身份（不是构建身份！）
+  _CONFIG_PATH: '/etc/cr-check/policy.yaml'                    # 策略文件在镜像里的位置
+  # ↓ 这两个由 trigger 下发；默认值留空 → 部署步骤会主动 fail fast（见 step ③）
+  _GITHUB_APP_ID: ''
+  _GITHUB_APP_INSTALLATION_ID: ''
+
+steps:
+  # ── ① 单元测试 ──────────────────────────────────────────────────────────
+  # 目的：★ 门禁服务自己必须先通过测试。cr-check 是"判定别人能不能合"的，
+  #       它自己出错 = 全员 PR 被误判 → 所以单测是这道防线的第一层。
+  # 注意：
+  #   · builder 镜像 golang:1.27 自带 git/go（但**没有 curl**，别指望）。
+  #   · dir 是**相对 /workspace** 的路径。
+  #     ★ 本仓库若独立成一个 repo，dir 要改成 '.'；这里假设它被放在 monorepo 的 cr-check/ 下。
+  #   · GOCACHE 指到 /workspace → 缓存跟着 workspace 走。
+  - id: 'unit-test'
+    name: 'golang:1.27'
+    dir: 'cr-check'
+    entrypoint: bash
+    args:
+      - '-c'
+      - |
+        set -euo pipefail
+        echo "=== go version ==="
+        go version
+        echo "=== go vet（静态检查）==="
+        go vet ./...
+        echo "=== go test（带竞态检测 + 覆盖率）==="
+        go test -race -cover ./...
+    env:
+      - 'GOCACHE=/workspace/.cache/go-build'
+      - 'GOMODCACHE=/workspace/.cache/go-mod'
+      - 'GOFLAGS=-mod=mod'
+    timeout: '900s'
+
+  # ── ② 构建镜像（Kaniko）────────────────────────────────────────────────
+  # ★ 为什么不用 gcr.io/cloud-builders/docker？
+  #   那个 builder 用的是 docker-in-docker，需要 privileged；
+  #   Kaniko 是**直接跑在容器里**的、无 daemon 的构建器 → 更安全、更快。
+  # ★ 为什么用 Kaniko 而不是 Cloud Build 默认的 docker builder？
+  #   因为 **Cloud Build 默认不缓存 docker layer**（每次都从零拉 base 镜像），
+  #   开着缓存后第二次构建能省掉绝大部分时间。缓存默认 TTL 6 小时。
+  #
+  # ★ --digest-file 是这里的关键：
+  #   它把"这次构建产出的不可变摘要"写到文件里，后续 step（部署）就能
+  #   用 **digest** 而不是 tag 来部署 —— tag 可被覆盖，digest 不可变，
+  #   这是审计链不断的前提。
+  - id: 'build-image'
+    name: 'gcr.io/kaniko-project/executor:latest'   # ★ 生产建议钉 digest，别用 latest
+    args:
+      - '--dockerfile=Dockerfile'
+      - '--context=dir:///workspace/cr-check'          # 构建上下文
+      - '--destination=$_AR/cr-check:$COMMIT_SHA'      # tag 用 commit SHA（不可变、可追溯）
+      - '--cache=true'                                 # 开启 layer 缓存
+      - '--cache-repo=$_AR/cr-check-cache'             # 缓存在哪（仓库要先建好）
+      - '--cache-ttl=21600'                            # 缓存有效期 6 小时（秒）
+      - '--digest-file=/workspace/digest.txt'          # ★ 把 digest 写出来，给下一步用
+      - '--reproducible'                               # 去掉时间戳 → 同样输入产出同样 digest
+      - '--verbosity=info'
+    timeout: '1200s'
+
+  # ── ③ 部署到 Cloud Run ──────────────────────────────────────────────────
+  # 这一步干的事：**把刚才那个 digest 对应的镜像，变成一个能被 GitHub 调用的公网服务**。
+  #
+  # ★ 为什么必须是 Cloud Run（而不是在 build 里跑测试）？
+  #   GitHub 的 webhook 是**持续在线**的：它随时可能 POST 过来。
+  #   build 是一次性的、跑完就销毁 —— 所以"接 webhook"必须是一个长驻服务，
+  #   Cloud Run（serverless、按请求计费、自带公网 HTTPS 入口）正合适。
+  #
+  # ★ 身份两套，别搞混：
+  #   · 构建身份（这个 build 用谁的 SA 调 gcloud）→ 文件末尾的 serviceAccount
+  #   · 运行时身份（Cloud Run 服务自己用谁的 SA 调 GitHub API）→ --service-account=$_RUNTIME_SA
+  #   ★ 部署 SA 必须有 iam.serviceAccountUser on 运行时 SA，否则这一步报权限错。
+  #
+  # ★ 凭据为什么"不用读出来"？
+  #   --set-secrets 引用的**只是 Secret Manager 里的名字**，
+  #   Cloud Run 运行时自己去取明文 → 密钥**不会出现在 build 日志里**，
+  #   build 也不需要任何 secret 的读权限。这是"密钥不进 CI"的关键做法。
+  #   （代价：★ Cloud Run 里 GITHUB_APP_PRIVATE_KEY 是**内容**不是路径，
+  #     而 cr-check 读的是 GITHUB_APP_PRIVATE_KEY_PATH（文件）→
+  #     需要镜像里有个 entrypoint 包装脚本把 env 写成文件，见本步骤末尾的补丁说明。）
+  - id: 'deploy-run'
+    name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'   # ★ slim 版没有 curl，冒烟测试要用全量版
+    entrypoint: bash
+    args:
+      - '-c'
+      - |
+        set -euo pipefail
+
+        # 0) fail fast：关键参数没下发就别部署（否则会部署出一个"跑不起来"的版本）
+        if [ -z "${_GITHUB_APP_ID}" ] || [ -z "${_GITHUB_APP_INSTALLATION_ID}" ]; then
+          echo "[FAIL] _GITHUB_APP_ID / _GITHUB_APP_INSTALLATION_ID 没下发"
+          echo "       请在 trigger 上加：--substitutions=_GITHUB_APP_ID=...,_GITHUB_APP_INSTALLATION_ID=..."
+          exit 1
+        fi
+
+        # 1) 用 digest 而不是 tag 部署
+        DIGEST="$(cat /workspace/digest.txt)"
+        IMAGE="${_AR}/cr-check@${DIGEST}"
+        echo ">>> 部署镜像：${IMAGE}"
+
+        gcloud run deploy "$_SERVICE" \
+          --image="${IMAGE}" \
+          --region="$_REGION" \
+          --platform=managed \
+          --service-account="$_RUNTIME_SA" \
+          --port=8081 \
+          --ingress=all \
+          --allow-unauthenticated \
+          --min-instances=0 \
+          --max-instances=10 \
+          --concurrency=80 \
+          --timeout=30s \
+          --set-env-vars="GITHUB_APP_ID=${_GITHUB_APP_ID},GITHUB_APP_INSTALLATION_ID=${_GITHUB_APP_INSTALLATION_ID},CR_CHECK_CONFIG=$_CONFIG_PATH,GOOGLE_CLOUD_PROJECT=${PROJECT_ID}" \
+          --set-secrets="WEBHOOK_SECRET=cr-check-webhook-secret:latest,GITHUB_APP_PRIVATE_KEY=cr-check-app-private-key:latest,CR_PLATFORM_TOKEN=cr-check-crplatform-token:latest" \
+          --quiet
+
+        echo ">>> 部署完成，进入冒烟验证"
+    env:
+      # ★ automapSubstitutions: true 会把自定义 substitution 也带成同名环境变量。
+      - '_GITHUB_APP_ID=$_GITHUB_APP_ID'
+      - '_GITHUB_APP_INSTALLATION_ID=$_GITHUB_APP_INSTALLATION_ID'
+    waitFor: ['build-image']
+    timeout: '600s'
+
+  # ── ④ 冒烟验证（部署完必须自己确认它活着）────────────────────────────────
+  # ★ 门禁服务挂掉的后果：GitHub 投递失败 → PR 永远等不到 check →
+  #   全员卡住（而且看不出卡在哪）。所以"部署后自检"不是可选项。
+  #
+  # 这里验两件事：
+  #   1) /healthz 通 → 进程活着；
+  #   2) 打一发**没有签名**的 webhook → 期望 401 → 证明**验签确实生效**。
+  #      （没配 WEBHOOK_SECRET 的开发环境会返回 200/400，那也说明服务在工作。）
+  - id: 'smoke-test'
+    name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    entrypoint: bash
+    args:
+      - '-c'
+      - |
+        set -uo pipefail
+        URL="$(gcloud run services describe "$_SERVICE" --region="$_REGION" --format='value(status.url)')"
+        echo ">>> service url: ${URL}"
+
+        echo "--- ① 健康检查 ---"
+        curl -fsS "${URL}/healthz" && echo " [OK]"
+
+        echo "--- ② 无签名 webhook（期望 401 = 验签生效）---"
+        CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST "${URL}/github/webhook" \
+          -H 'Content-Type: application/json' \
+          -H 'X-GitHub-Event: pull_request' \
+          -H 'X-GitHub-Delivery: smoke-test-0001' \
+          -d '{"action":"opened"}')
+        echo "http_code=${CODE}"
+        if [ "${CODE}" = "401" ] || [ "${CODE}" = "403" ]; then
+          echo " [OK] 验签生效，未签名请求被拒"
+        elif [ "${CODE}" = "200" ] || [ "${CODE}" = "400" ]; then
+          echo " [WARN] 服务在工作但没拦住未签名请求（确认 WEBHOOK_SECRET 已注入）"
+        else
+          echo " [FAIL] webhook 端点异常"; exit 1
+        fi
+    waitFor: ['deploy-run']
+    timeout: '300s'
+
+# ── 全局选项 ──────────────────────────────────────────────────────────────
+timeout: '1800s'          # 整个 build 的墙钟上限（秒）
+queueTtl: '600s'         # 排队等待上限：排队不计费，但会拖长交付
+
+options:
+  machineType: 'E2_HIGHCPU_8'     # 构建机规格。编译 Go 用不到这么高，E2_MEDIUM 也够
+  diskSizeGb: '30'               # 构建盘大小：go module cache + docker layer 都要占
+  logging: 'CLOUD_LOGGING_ONLY'  # ★ 不要用 GCS_ONLY：日志留在 Cloud Logging 里才能被检索/告警
+  sourceProvenanceHash: 'SHA256' # ★ 生成 SLSA provenance：证明"这个镜像确实是我们构建的"
+  substitutionOption: 'STRICT'   # ★ 未定义的 substitution 直接失败，而不是静默变空串
+  automapSubstitutions: true     # 把内置 + 自定义 substitution 自动变成同名环境变量
+  env:
+    - 'GOFLAGS=-mod=mod'
+    - 'GOCACHE=/workspace/.cache/go-build'
+
+# 构建身份（BYOSA）★★ 注意：trigger 场景下这里会被 trigger 上的 SA 覆盖。
+# ★ 别用默认 SA（权限过大）。这个 SA 最小需要：
+#   roles/logging.logWriter         写日志
+#   roles/artifactregistry.writer   推镜像
+#   roles/cloudbuild.builds.editor  构建/查询 build
+#   roles/run.developer             部署 Cloud Run
+#   roles/iam.serviceAccountUser    on 运行时 SA（$_RUNTIME_SA）
+serviceAccount: 'projects/$PROJECT_ID/serviceAccounts/cr-check-build@$PROJECT_ID.iam.gserviceaccount.com'
+
+# ── 产出物 ────────────────────────────────────────────────────────────────
+# 落一份到 GCS：digest 记录 + 部署结果，便于事后追溯"线上跑的是哪个镜像"。
+artifacts:
+  objects:
+    location: 'gs://YOUR_BUCKET/cr-check-builds/'
+    paths:
+      - 'digest.txt'
+
+# =============================================================================
+# 附：部署前必须准备好的东西（按顺序）
+# =============================================================================
+#
+# ① Artifact Registry 仓库（两个：镜像 + 缓存）
+#      gcloud artifacts repositories create cr-check \
+#        --repository-format=docker --location=asia-northeast1
+#      gcloud artifacts repositories create cr-check-cache \
+#        --repository-format=docker --location=asia-northeast1
+#
+# ② Secret Manager 里的三个 secret
+#      gcloud secrets create cr-check-webhook-secret --replication-policy=automatic
+#      gcloud secrets create cr-check-app-private-key --replication-policy=automatic
+#      gcloud secrets create cr-check-crplatform-token --replication-policy=automatic
+#      gcloud secrets versions add cr-check-app-private-key --data-file=app.pem
+#      ★ "latest" 这个 version 别名是允许的，但生产建议钉版本号。
+#
+# ③ 两个服务账号
+#      cr-check-build@...   部署身份（上面 serviceAccount）
+#      cr-check-run@...     运行时身份（$_RUNTIME_SA，Cloud Run 用它调 GitHub API）
+#      并给 cr-check-build 授予 iam.serviceAccountUser on cr-check-run。
+#
+# ④ Dockerfile 补两行（当前 Dockerfile 只 COPY 了二进制，缺配置和私钥落地）
+#      # Dockerfile
+#      COPY config/policy.yaml /etc/cr-check/policy.yaml
+#      COPY scripts/entrypoint.sh /entrypoint.sh
+#      ENTRYPOINT ["/entrypoint.sh"]
+#
+#      # scripts/entrypoint.sh  —— 把 Secret Manager 注入的 PEM 写成文件
+#      #!/bin/sh
+#      set -e
+#      if [ -n "${GITHUB_APP_PRIVATE_KEY:-}" ]; then
+#        mkdir -p /tmp/cr-check
+#        printf '%s' "${GITHUB_APP_PRIVATE_KEY}" > /tmp/cr-check/private-key.pem
+#        export GITHUB_APP_PRIVATE_KEY_PATH=/tmp/cr-check/private-key.pem
+#      fi
+#      exec /cr-check "$@"
+#
+# ⑤ 部署完把 Cloud Run 的 URL 填进 GitHub App 的 Webhook URL
+#      ★ 顺序不能反：服务先起来、URL 先能访问，再去 GitHub 填。
+#        填了 URL 但服务没起来 → GitHub 的 ping 投递失败 → 门禁**静默失效**。

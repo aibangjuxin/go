@@ -3,6 +3,8 @@
 > 📌 **Mind Map**：[cr-check-mindmap.md](cr-check-mindmap.md) —— 本项目知识导览（mermaid 思维导图 + R1~R7 判定引擎详解）
 >
 > 📌 **切换方案**：[actions-to-webhook-migration.md](actions-to-webhook-migration.md) —— 把 GitHub Actions 免费提供的门禁换成自研 Webhook：要准备什么、哪些已有、哪些要新写
+>
+> 📌 **核心概念速查**：[github-ci-test-concepts.md](github-ci-test-concepts.md) —— GitHub × CI Test 全链路（Webhook → Cloud Build → 回写 Check → 门禁 → CR Check）的核心概念与一句话解释
 
 > **这是自研 GitHub App（CR Check）的可运行代码。**
 >
